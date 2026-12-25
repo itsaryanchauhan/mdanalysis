@@ -50,6 +50,8 @@ Fixes
    docstrings (Issue #5575).
 
 Enhancements
+ * `IMDReader` can read legacy IMDv2 streams for monitoring when
+   `imdclient >= 0.3.0` is installed (Issue #5595).
  * DSSP finds the hydrogens of all residues with one selection instead of
    one per residue, so constructing DSSP is 30-50x faster, and fills in
    hydrogen positions without a loop over residues for

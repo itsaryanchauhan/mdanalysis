@@ -8,6 +8,7 @@ from weakref import ref
 
 import pytest
 import numpy as np
+from packaging.version import Version
 from numpy.testing import assert_allclose
 
 import MDAnalysis as mda
@@ -15,6 +16,7 @@ from MDAnalysis.coordinates.IMD import (
     HAS_IMDCLIENT,
     MIN_IMDCLIENT_VERSION,
     IMDReader,
+    imdclient_version,
 )
 from MDAnalysis.transformations import translate
 
@@ -573,22 +575,73 @@ def test_imd_format_hint():
 
 
 @pytest.mark.skipif(not HAS_IMDCLIENT, reason="IMDClient not installed")
-def test_wrong_imd_protocol_version(universe, imdsinfo):
-    """Test that IMDReader raises ValueError for non-v3 protocol versions."""
-    # Modify the fixture to have wrong version
-    imdsinfo.version = 2  # Wrong version, should be 3
+@pytest.mark.parametrize("with_energies", [False, True])
+def test_create_imdv2_universe(universe, with_energies):
+    """Read legacy positions without inventing unavailable frame fields."""
+    pytest.importorskip("imdclient", minversion="0.3.0")
+    from imdclient.tests.utils import create_default_imdsinfo_v2
 
+    expected = [universe.trajectory[i].positions.copy() for i in range(2)]
+    server = InThreadIMDServer(universe.trajectory)
+    imdsinfo = create_default_imdsinfo_v2()
+    imdsinfo.energies = with_energies
+    server.set_imdsessioninfo(imdsinfo)
+    server.handshake_sequence("localhost")
+    reader = None
+    try:
+        reader = mda.Universe(
+            COORDINATES_TOPOLOGY,
+            f"imd://localhost:{server.port}",
+            timeout=3,
+        ).trajectory
+        server.join_accept_thread()
+        server.send_frame(1)
+        server.disconnect()
+        actual = []
+        for ts in reader:
+            assert ts.dimensions is None
+            assert not ts.has_velocities
+            assert not ts.has_forces
+            assert not {"time", "dt", "step"} & ts.data.keys()
+            if with_energies:
+                assert ts.data["potential_energy"] == ts.frame + 3
+            else:
+                assert "potential_energy" not in ts.data
+            actual.append(ts.positions.copy())
+        assert_allclose(actual, expected)
+    finally:
+        server.join_accept_thread()
+        server.cleanup()
+        if reader is not None:
+            reader.close()
+
+
+@pytest.mark.skipif(
+    not HAS_IMDCLIENT or imdclient_version >= Version("0.3.0"),
+    reason="requires a supported imdclient release older than 0.3.0",
+)
+def test_imdv2_requires_compatible_client(universe, imdsinfo):
+    """Do not open legacy streams on a client that mishandles energy packets."""
+    from imdclient.IMDProtocol import IMDHeaderType
+
+    imdsinfo.version = 2
+    imdsinfo.time = imdsinfo.box = False
+    imdsinfo.velocities = imdsinfo.forces = imdsinfo.energies = False
     server = InThreadIMDServer(universe.trajectory)
     server.set_imdsessioninfo(imdsinfo)
     server.handshake_sequence("localhost", first_frame=False)
-    # no EOF needed- client should fail before parsing frames
-    with pytest.raises(
-        ValueError,
-        match=rf"IMDReader: Detected IMD version v{imdsinfo.version}, "
-        rf"but IMDReader is only compatible with v3",
-    ):
-        IMDReader(
-            f"imd://localhost:{server.port}",
-            n_atoms=universe.trajectory.n_atoms,
-        )
-    server.cleanup()
+    try:
+        with pytest.raises(
+            ValueError, match=r"IMDv2 streams require imdclient >= 0\.3\.0"
+        ):
+            mda.Universe(
+                COORDINATES_TOPOLOGY,
+                f"imd://localhost:{server.port}",
+                timeout=1,
+            )
+        server.join_accept_thread()
+        server.expect_packet(IMDHeaderType.IMD_DISCONNECT)
+        assert server.conn.recv(1) == b""
+    finally:
+        server.join_accept_thread()
+        server.cleanup()

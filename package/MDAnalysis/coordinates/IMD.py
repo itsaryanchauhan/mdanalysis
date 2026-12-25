@@ -25,21 +25,26 @@ IMDReader --- :mod:`MDAnalysis.coordinates.IMD`
 ===============================================
 
 This module provides support for reading molecular dynamics simulation data via the
-`Interactive Molecular Dynamics (IMD) protocol v3 <IMDv3_>`_ and the `imdclient`_ package :footcite:p:`Thirumalaiswamy2026`.
+`Interactive Molecular Dynamics (IMD) <IMD_>`_ protocols v2 and v3 and the
+`imdclient`_ package :footcite:p:`Thirumalaiswamy2026`.
 The IMD protocol allows two-way communicating molecular simulation data through a socket.
 Via IMD, a simulation engine sends data to a receiver (in this case, the :class:`~imdclient.IMDClient.IMDClient`) and the receiver can send forces and specific control
 requests (such as pausing, resuming, or terminating the simulation) back to the simulation engine.
 
 .. note::
-   This reader only supports `IMDv3`_, which is implemented in GROMACS, LAMMPS, and NAMD at varying
-   stages of development. See the `imdclient simulation engine docs`_ for more.
-   While IMDv2 is widely available in simulation engines, it was designed primarily for visualization
-   and gaps are allowed in the stream (i.e., an inconsistent number of integrator time steps between transmitted coordinate arrays is allowed)
+   Legacy IMDv2 streams require ``imdclient >= 0.3.0`` and are intended for
+   visualization and monitoring. They do not provide simulation time, box,
+   velocities, or forces. Coordinate frames may be separated by inconsistent
+   numbers of integration steps, and energy units can depend on the engine.
+   With imdclient 0.3.0, a stream that starts without energy packets and later
+   sends them can fail inside the client. The ``Timestep.time`` fallback for
+   frames without time data does not represent measured simulation time.
+   See the `imdclient simulation engine docs`_ for engine support.
 
 The :class:`IMDReader` connects to a simulation via a socket and receives coordinate,
 velocity, force, and energy data as the simulation progresses. This allows for real-time
 monitoring and analysis of ongoing simulations. It uses the `imdclient package <imdclient_>`_
-(dependency) to implement the IMDv3 protocol and manage the socket connection and data parsing.
+(dependency) to negotiate the IMD protocol, manage the socket connection, and parse incoming data.
 
 .. seealso::
    :class:`IMDReader`
@@ -51,7 +56,7 @@ monitoring and analysis of ongoing simulations. It uses the `imdclient package <
    `imdclient GitHub repository <https://github.com/Becksteinlab/imdclient>`__
       Source code and development resources
 
-.. _`IMDv3`: https://imdclient.readthedocs.io/en/latest/protocol_v3.html
+.. _`IMD`: https://imdclient.readthedocs.io/en/latest/usage.html
 .. _`imdclient`: https://github.com/Becksteinlab/imdclient
 .. _`imdclient simulation engine docs`: https://imdclient.readthedocs.io/en/latest/usage.html
 
@@ -175,6 +180,7 @@ from ..due import due, Doi
 from MDAnalysis.lib.util import store_init_arguments
 
 MIN_IMDCLIENT_VERSION = Version("0.2.2")
+MIN_IMDV2_CLIENT_VERSION = Version("0.3.0")
 
 try:
     import imdclient
@@ -213,16 +219,16 @@ logger = logging.getLogger("MDAnalysis.coordinates.IMDReader")
 
 class IMDReader(StreamReaderBase):
     """
-    Coordinate reader implementing the IMDv3 protocol for streaming simulation data.
+    Coordinate reader for streaming simulation data via IMDv2 or IMDv3.
 
     This class handles the technical aspects of connecting to IMD-enabled simulation
     engines and processing the incoming data stream. For usage examples and protocol
     overview, see the module documentation above.
 
-    The reader manages socket connections, data buffering, and frame parsing according
-    to the IMDv3 specification. It automatically handles different data packet types
-    (coordinates, velocities, forces, energies, timing) and populates MDAnalysis
-    timestep objects accordingly.
+    The reader uses the negotiated protocol version to populate MDAnalysis
+    timestep objects with the fields supplied by the engine. IMDv2 supplies
+    coordinates and optionally energies; IMDv3 can also supply velocities,
+    forces, box dimensions, and timing.
 
     Parameters
     ----------
@@ -304,10 +310,21 @@ class IMDReader(StreamReaderBase):
         )
 
         imdsinfo = self._imdclient.get_imdsessioninfo()
-        if imdsinfo.version != 3:
+        if imdsinfo.version not in (2, 3):
             raise ValueError(
                 f"IMDReader: Detected IMD version v{imdsinfo.version}, "
-                + "but IMDReader is only compatible with v3"
+                + "but IMDReader is only compatible with v2 and v3"
+            )
+
+        if (
+            imdsinfo.version == 2
+            and imdclient_version < MIN_IMDV2_CLIENT_VERSION
+        ):
+            self.close()
+            self._imdclient = None
+            raise ValueError(
+                f"IMDReader: IMDv2 streams require imdclient >= "
+                f"{MIN_IMDV2_CLIENT_VERSION}, but {imdclient_version} is installed"
             )
 
         self.ts = self._Timestep(
